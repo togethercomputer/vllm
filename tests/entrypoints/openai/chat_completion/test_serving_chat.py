@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import json
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -47,6 +48,7 @@ from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.tool_parsers import ToolParser, ToolParserManager
+from vllm.tool_parsers.gemma4_tool_parser import Gemma4ToolParser
 from vllm.v1.engine.async_llm import AsyncLLM
 
 GPT_OSS_MODEL_NAME = "openai/gpt-oss-20b"
@@ -2205,3 +2207,95 @@ class TestServingChatGemma4StopHoldback:
         message = response.choices[0].message
         assert message.reasoning == "The user asks."
         assert message.content == answer
+
+    _THOUGHT = [
+        "<|channel>",
+        "thought",
+        "\n",
+        "The",
+        " user",
+        " asks",
+        ".",
+        "<channel|>",
+    ]
+    _NAMED = {"type": "function", "function": {"name": "get_weather"}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_len", [0, 1, 4, 9, 10, 11, 20, 40])
+    @pytest.mark.parametrize(
+        "tool_kwargs, answer_tokens, content, tool_call",
+        [
+            pytest.param(
+                {"tools": _FLUSH_TEST_TOOLS},
+                ["Paris", " it", " is", "."],
+                "Paris it is.",
+                None,
+                id="auto_answer",
+            ),
+            pytest.param(
+                {"tools": _FLUSH_TEST_TOOLS},
+                ["<|tool_call>", "call", ":", "get_weather", "{", "location", ":"]
+                + ['<|"|>', "Paris", '<|"|>', "}", "<tool_call|>"],
+                "",
+                ("get_weather", {"location": "Paris"}),
+                id="auto_tool_call",
+            ),
+            pytest.param(
+                {"tools": _FLUSH_TEST_TOOLS, "tool_choice": "required"},
+                ['[{"', "name", '":', ' "', "get_weather", '",', ' "parameters', '":']
+                + [' {"', "location", '":', ' "', "Paris", '"}', "}]"],
+                "",
+                ("get_weather", {"location": "Paris"}),
+                id="required",
+            ),
+            pytest.param(
+                {"tools": _FLUSH_TEST_TOOLS, "tool_choice": _NAMED},
+                ['{"', "location", '":', ' "', "Paris", '"}'],
+                "",
+                ("get_weather", {"location": "Paris"}),
+                id="named",
+            ),
+        ],
+    )
+    async def test_reasoning_to_tools_handoff(
+        self,
+        request,
+        parser_serving_chat,
+        tool_kwargs,
+        answer_tokens,
+        content,
+        tool_call,
+        stop_len,
+    ):
+        """The handoff from the reasoning parser to tool parsing is driven by
+        token ids, which the detokenizer does not hold back; the reasoning
+        tail and the <channel|> text can still be in flight at that point."""
+        known_limitation = {
+            "auto_tool_call-40": "Gemma4ToolParser drops a tool call whose "
+            "start and end markers arrive in the same delta",
+            "named-40": "named tool_choice only streams text handed off by the "
+            "reasoning parser on the next delta, so a handoff on the final "
+            "delta loses the arguments",
+        }.get(request.node.callspec.id)
+        if known_limitation:
+            request.applymarker(pytest.mark.xfail(reason=known_limitation, strict=True))
+        parser_serving_chat.tool_parser = Gemma4ToolParser
+        steps = _gemma4_stop_holdback_steps(self._THOUGHT + answer_tokens, stop_len)
+
+        response = await _stream_chat_steps(
+            parser_serving_chat,
+            _streaming_chat_request(**tool_kwargs),
+            steps,
+            Gemma4ReasoningParser(_gemma4_tokenizer()),
+            tokenizer=_gemma4_tokenizer(),
+        )
+
+        message = response.choices[0].message
+        assert message.reasoning == "The user asks."
+        assert (message.content or "") == content
+        if tool_call is None:
+            assert not message.tool_calls
+        else:
+            assert len(message.tool_calls) == 1
+            function = message.tool_calls[0].function
+            assert (function.name, json.loads(function.arguments)) == tool_call

@@ -384,3 +384,18 @@ def test_gemma4_streaming_split_at_every_position(
         assert got == (reasoning, content), f"split at {i}: {text[:i]!r}"
 
     assert _stream(parser_cls(generic_tokenizer), list(text)) == (reasoning, content)
+
+
+def test_gemma4_is_reasoning_text_pending(generic_tokenizer):
+    parser = ReasoningParserManager.get_reasoning_parser(parser_name)(generic_tokenizer)
+    vocab = generic_tokenizer.get_vocab()
+    start, end = vocab["<|channel>"], vocab["<channel|>"]
+    ids = [start, 1, end]
+
+    assert not parser.is_reasoning_text_pending("", [])
+    # <channel|> generated but its text still held back by the detokenizer.
+    assert parser.is_reasoning_text_pending("<|channel>thought\nok", ids)
+    assert parser.is_reasoning_text_pending("<|channel>thought\nok<chann", ids)
+    assert not parser.is_reasoning_text_pending("<|channel>thought\nok<channel|>", ids)
+    # Reasoning ended by a tool call (no <channel|>) is never deferred.
+    assert not parser.is_reasoning_text_pending("<|tool", [vocab["<|tool_call>"]])

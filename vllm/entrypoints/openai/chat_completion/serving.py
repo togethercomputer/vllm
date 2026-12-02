@@ -552,6 +552,9 @@ class OpenAIServingChat(OpenAIServing):
             # For reasoning parser and tool call all enabled
             added_content_delta_arr = [False] * num_choices
             reasoning_end_arr = [False] * num_choices
+            # Token ids show reasoning ended, but its text may still be held
+            # back by the detokenizer (see is_reasoning_text_pending).
+            reasoning_end_pending_arr = [False] * num_choices
             prompt_is_reasoning_end_arr: list[bool | None] = [None] * num_choices
         else:
             all_previous_token_ids = None
@@ -779,8 +782,11 @@ class OpenAIServingChat(OpenAIServing):
                         if (
                             reasoning_parser
                             and not reasoning_end_arr[i]
-                            and not reasoning_parser.is_reasoning_end(
-                                previous_token_ids
+                            and (
+                                reasoning_end_pending_arr[i]
+                                or not reasoning_parser.is_reasoning_end(
+                                    previous_token_ids
+                                )
                             )
                         ):
                             assert reasoning_parser is not None
@@ -800,7 +806,17 @@ class OpenAIServingChat(OpenAIServing):
                             if reasoning_parser.is_reasoning_end(
                                 as_list(output.token_ids)
                             ):
+                                reasoning_end_pending_arr[i] = True
+                            if reasoning_end_pending_arr[i] and not (
+                                reasoning_parser.is_reasoning_text_pending(
+                                    current_text, current_token_ids
+                                )
+                            ):
                                 reasoning_end_arr[i] = True
+                                delta_message = self._merge_delta_messages(
+                                    delta_message,
+                                    reasoning_parser.flush_reasoning_streaming(),
+                                )
                                 if delta_message and delta_message.content:
                                     # This need to be added to next `delta_text`
                                     current_text = delta_message.content
@@ -878,7 +894,17 @@ class OpenAIServingChat(OpenAIServing):
                                 )
                             )
                             if reasoning_parser.is_reasoning_end(output_token_ids):
+                                reasoning_end_pending_arr[i] = True
+                            if reasoning_end_pending_arr[i] and not (
+                                reasoning_parser.is_reasoning_text_pending(
+                                    current_text, current_token_ids
+                                )
+                            ):
                                 reasoning_end_arr[i] = True
+                                delta_message = self._merge_delta_messages(
+                                    delta_message,
+                                    reasoning_parser.flush_reasoning_streaming(),
+                                )
                                 if delta_message and delta_message.content:
                                     current_text = delta_message.content
                                     delta_message.content = None
@@ -919,6 +945,9 @@ class OpenAIServingChat(OpenAIServing):
                         assert added_content_delta_arr is not None
                         assert reasoning_end_arr is not None
                         output_token_ids = as_list(output.token_ids)
+                        # Reasoning emitted in the same delta as the handoff to
+                        # the tool parser.
+                        handoff_delta_message: DeltaMessage | None = None
                         if not reasoning_end_arr[i]:
                             # When encountering think end id in prompt_token_ids
                             # i.e {"enable_thinking": False},
@@ -944,7 +973,17 @@ class OpenAIServingChat(OpenAIServing):
                                 # Remove the text and token ids related
                                 # to 'reasoning'.
                                 if reasoning_parser.is_reasoning_end(output_token_ids):
+                                    reasoning_end_pending_arr[i] = True
+                                if reasoning_end_pending_arr[i] and not (
+                                    reasoning_parser.is_reasoning_text_pending(
+                                        current_text, current_token_ids
+                                    )
+                                ):
                                     reasoning_end_arr[i] = True
+                                    delta_message = self._merge_delta_messages(
+                                        delta_message,
+                                        reasoning_parser.flush_reasoning_streaming(),
+                                    )
                                     current_token_ids = (
                                         reasoning_parser.extract_content_ids(
                                             output_token_ids
@@ -955,6 +994,7 @@ class OpenAIServingChat(OpenAIServing):
                                         delta_message.content = None
                                     else:
                                         current_text = ""
+                                    handoff_delta_message = delta_message
                                 elif output.finish_reason is not None:
                                     delta_message = self._merge_delta_messages(
                                         delta_message,
@@ -988,6 +1028,9 @@ class OpenAIServingChat(OpenAIServing):
                                     delta_message,
                                     tool_parser.flush_tool_calls_streaming(),
                                 )
+                            delta_message = self._merge_delta_messages(
+                                handoff_delta_message, delta_message
+                            )
                             if delta_message and delta_message.tool_calls:
                                 tools_streamed[i] = True
                     # when only tool calls
@@ -1811,21 +1854,20 @@ class OpenAIServingChat(OpenAIServing):
 
     @staticmethod
     def _merge_delta_messages(
-        delta_message: DeltaMessage | None, flushed: DeltaMessage | None
+        delta_message: DeltaMessage | None, later: DeltaMessage | None
     ) -> DeltaMessage | None:
-        """Append text a parser flushed at end of stream to this delta."""
-        if flushed is None:
+        """Append the reasoning, content and tool calls of ``later`` (parsed
+        after ``delta_message`` within the same chunk) to ``delta_message``."""
+        if later is None:
             return delta_message
         if delta_message is None:
-            return flushed
-        if flushed.reasoning:
-            delta_message.reasoning = (
-                delta_message.reasoning or ""
-            ) + flushed.reasoning
-        if flushed.content:
-            delta_message.content = (delta_message.content or "") + flushed.content
-        if flushed.tool_calls:
-            delta_message.tool_calls = delta_message.tool_calls + flushed.tool_calls
+            return later
+        if later.reasoning:
+            delta_message.reasoning = (delta_message.reasoning or "") + later.reasoning
+        if later.content:
+            delta_message.content = (delta_message.content or "") + later.content
+        if later.tool_calls:
+            delta_message.tool_calls = delta_message.tool_calls + later.tool_calls
         return delta_message
 
     @staticmethod

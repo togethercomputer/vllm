@@ -122,6 +122,17 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
                 return True
         return False
 
+    def is_reasoning_text_pending(
+        self, current_text: str, current_token_ids: Sequence[int]
+    ) -> bool:
+        # Each <channel|> token's text appears literally in the stream
+        # (skip_special_tokens=False), so fewer markers in the text than in
+        # the token ids means the detokenizer still holds back the end of a
+        # thought block.
+        return current_token_ids.count(self.end_token_id) > current_text.count(
+            self.end_token
+        )
+
     # ------------------------------------------------------------------
     # Non-streaming path
     # ------------------------------------------------------------------
