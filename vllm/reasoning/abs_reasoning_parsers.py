@@ -165,8 +165,9 @@ class ReasoningParser:
         self, current_text: str, current_token_ids: Sequence[int]
     ) -> bool:
         """
-        Check whether text that ends the reasoning section has not been
-        streamed yet, although `is_reasoning_end` already saw its token ids.
+        Check whether streaming must stay with this parser although
+        `is_reasoning_end` already saw the end of reasoning in the token ids,
+        because the text that ends the reasoning has not been streamed yet.
 
         Streamed text can lag behind token ids: while stop strings are
         active the detokenizer holds back the tail of the output text. When

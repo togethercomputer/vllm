@@ -129,9 +129,11 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
         # Each <channel|> token's text appears literally in the stream
         # (skip_special_tokens=False), so fewer markers in the text than in
         # the token ids means the detokenizer still holds back the end of a
-        # thought block.
-        return current_token_ids.count(self.end_token_id) > current_text.count(
-            self.end_token
+        # thought block. The ids may also show a further block already
+        # reopened, whose text must reach this parser too.
+        return not self.is_reasoning_end(current_token_ids) or (
+            current_token_ids.count(self.end_token_id)
+            > current_text.count(self.end_token)
         )
 
     # ------------------------------------------------------------------
@@ -304,7 +306,7 @@ def _partial_marker_len(text: str, markers: tuple[str, ...]) -> int:
     one of ``markers`` (0 if none)."""
     for n in range(min(len(text), max(map(len, markers)) - 1), 0, -1):
         suffix = text[-n:]
-        if any(m.startswith(suffix) for m in markers):
+        if any(len(suffix) < len(m) and m.startswith(suffix) for m in markers):
             return n
     return 0
 
