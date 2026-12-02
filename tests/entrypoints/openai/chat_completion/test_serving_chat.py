@@ -15,6 +15,7 @@ from tests.entrypoints.openai.utils import (
     verify_chat_response,
     verify_harmony_messages,
 )
+from tests.reasoning.utils import stop_holdback_deltas
 from tests.utils import RemoteOpenAIServer
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import MultiModalConfig
@@ -39,6 +40,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensPrompt
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.reasoning import ReasoningParser
+from vllm.reasoning.gemma4_reasoning_parser import Gemma4ReasoningParser
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.tokenizers import get_tokenizer
@@ -2139,3 +2141,67 @@ class TestServingChatStreamingFlush:
         )
 
         assert response.choices[0].message.content == "Hello there"
+
+
+_GEMMA4_VOCAB = {
+    "<|channel>": 100,
+    "<channel|>": 101,
+    "<|turn>": 102,
+    "<|tool_call>": 103,
+    "<|tool_response>": 104,
+    "<tool_call|>": 105,
+}
+
+
+def _gemma4_tokenizer() -> MagicMock:
+    tokenizer = MagicMock()
+    tokenizer.get_vocab.return_value = _GEMMA4_VOCAB
+    return tokenizer
+
+
+def _gemma4_stop_holdback_steps(
+    token_texts: list[str], stop_len: int
+) -> list[tuple[str, list[int]]]:
+    """Per-token (delta_text, token_ids) steps with the detokenizer's
+    stop-string holdback applied to the text (token ids are not held)."""
+    deltas = stop_holdback_deltas(token_texts, stop_len)
+    return [(d, [_GEMMA4_VOCAB.get(t, 1)]) for d, t in zip(deltas, token_texts)]
+
+
+class TestServingChatGemma4StopHoldback:
+    """MLE-10136: streaming with a stop list must not leak Gemma4 thinking
+    into content when the detokenizer splits a channel marker."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_len", [0, 1, 4, 9, 20])
+    @pytest.mark.parametrize(
+        "answer_tokens, answer",
+        [(["Paris"], "Paris"), (["Use", " <"], "Use <")],
+        ids=["answer", "answer_ends_with_lt"],
+    )
+    async def test_reasoning_only(
+        self, parser_serving_chat, answer_tokens, answer, stop_len
+    ):
+        token_texts = [
+            "<|channel>",
+            "thought",
+            "\n",
+            "The",
+            " user",
+            " asks",
+            ".",
+            "<channel|>",
+            *answer_tokens,
+        ]
+        steps = _gemma4_stop_holdback_steps(token_texts, stop_len)
+
+        response = await _stream_chat_steps(
+            parser_serving_chat,
+            _streaming_chat_request(),
+            steps,
+            Gemma4ReasoningParser(_gemma4_tokenizer()),
+        )
+
+        message = response.choices[0].message
+        assert message.reasoning == "The user asks."
+        assert message.content == answer

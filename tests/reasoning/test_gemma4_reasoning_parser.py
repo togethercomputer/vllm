@@ -3,7 +3,7 @@
 
 import pytest
 
-from tests.reasoning.utils import run_reasoning_extraction
+from tests.reasoning.utils import run_reasoning_extraction, stop_holdback_deltas
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
@@ -273,3 +273,114 @@ def test_gemma4_previous_turn_reasoning_is_reasoning_end(generic_tokenizer):
     )
     is_reasoning_end = parser.is_reasoning_end(output_tokens)
     assert not is_reasoning_end
+
+
+# ---------------------------------------------------------------------------
+# Markers split across deltas by the detokenizer's stop-string holdback
+# ---------------------------------------------------------------------------
+
+
+def _stream(parser: ReasoningParser, deltas: list[str]) -> tuple[str, str]:
+    """Stream ``deltas`` and flush at the end, as the serving layer does."""
+    msgs = [parser.extract_reasoning_streaming("", "", d, [], [], []) for d in deltas]
+    msgs.append(parser.flush_reasoning_streaming())
+    reasoning = "".join(m.reasoning or "" for m in msgs if m is not None)
+    content = "".join(m.content or "" for m in msgs if m is not None)
+    return reasoning, content
+
+
+SPLIT_MARKER_CASES = [
+    pytest.param(
+        ["<|channel>", "thought", "\n", "The", " user", " asks", ".", "<channel|>"]
+        + ["Paris"],
+        "The user asks.",
+        "Paris",
+        id="thought_then_answer",
+    ),
+    pytest.param(
+        ["<|channel>", "thought", "\n", "A", "<channel|>", "Mid", "<|channel>"]
+        + ["thought", "\n", "B", "<channel|>", "End"],
+        "AB",
+        "MidEnd",
+        id="multiple_blocks",
+    ),
+    pytest.param(
+        ["thought", "\n", "Answer", " here"],
+        "",
+        "Answer here",
+        id="bare_thought_label",
+    ),
+    pytest.param(
+        ["<|channel>", "thought", "\n", "x", "<channel|>", "Use", " <b>", "bold"]
+        + ["</b>", " or", " <|", "x", " here"],
+        "x",
+        "Use <b>bold</b> or <|x here",
+        id="angle_brackets_in_answer",
+    ),
+    pytest.param(
+        ["<|channel>", "thought", "\n", "still", " thinking"],
+        "still thinking",
+        "",
+        id="unclosed_thought",
+    ),
+    pytest.param(
+        ["<|channel>", "thought", "\n", "x", "<channel|>", "a", " <"],
+        "x",
+        "a <",
+        id="answer_ends_with_lt",
+    ),
+    pytest.param(
+        ["<|channel>", "thought", "\n", "x", "<channel|>", "a", " <|"],
+        "x",
+        "a <|",
+        id="answer_ends_with_lt_pipe",
+    ),
+    pytest.param(
+        ["<|channel>", "thought", "\n", "x", "<channel|>", "th"],
+        "x",
+        "th",
+        id="answer_is_label_prefix",
+    ),
+    pytest.param(
+        ["<|channel>", "thou"],
+        "thou",
+        "",
+        id="unclosed_thought_label_prefix",
+    ),
+]
+
+
+def _assert_no_marker_text(text: str) -> None:
+    for fragment in ("<|chan", "channel", "nel>", "el|>"):
+        assert fragment not in text, f"marker text {fragment!r} leaked: {text!r}"
+
+
+@pytest.mark.parametrize("stop_len", [0, 1, 2, 3, 4, 5, 9, 10, 11, 20])
+@pytest.mark.parametrize("token_texts, reasoning, content", SPLIT_MARKER_CASES)
+def test_gemma4_streaming_stop_holdback(
+    generic_tokenizer, token_texts, reasoning, content, stop_len
+):
+    """Every stop length must stream the same split as no stop at all."""
+    parser_cls = ReasoningParserManager.get_reasoning_parser(parser_name)
+    deltas = stop_holdback_deltas(token_texts, stop_len)
+
+    got_reasoning, got_content = _stream(parser_cls(generic_tokenizer), deltas)
+
+    assert (got_reasoning, got_content) == (reasoning, content)
+    assert _stream(parser_cls(generic_tokenizer), token_texts) == (reasoning, content)
+    _assert_no_marker_text(got_reasoning)
+    _assert_no_marker_text(got_content)
+
+
+@pytest.mark.parametrize("token_texts, reasoning, content", SPLIT_MARKER_CASES)
+def test_gemma4_streaming_split_at_every_position(
+    generic_tokenizer, token_texts, reasoning, content
+):
+    parser_cls = ReasoningParserManager.get_reasoning_parser(parser_name)
+    text = "".join(token_texts)
+
+    for i in range(1, len(text)):
+        got = _stream(parser_cls(generic_tokenizer), [text[:i], text[i:]])
+        assert got == (reasoning, content), f"split at {i}: {text[:i]!r}"
+
+    assert _stream(parser_cls(generic_tokenizer), list(text)) == (reasoning, content)
