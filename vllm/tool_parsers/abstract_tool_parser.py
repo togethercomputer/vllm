@@ -130,6 +130,16 @@ class ToolParser:
             "AbstractToolParser.extract_tool_calls_streaming has not been implemented!"
         )
 
+    def flush_tool_calls_streaming(self) -> DeltaMessage | None:
+        """
+        Return any text that `extract_tool_calls_streaming` held back waiting
+        for a later delta, and clear it.
+
+        Called by the serving layer once the stream finishes, so held-back
+        text is not lost when no further delta arrives.
+        """
+        return None
+
 
 class ToolParserManager:
     """

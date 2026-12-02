@@ -150,6 +150,16 @@ class ReasoningParser:
         previously been parsed and extracted (see constructor)
         """
 
+    def flush_reasoning_streaming(self) -> "DeltaMessage | None":
+        """
+        Return any text that `extract_reasoning_streaming` held back waiting
+        for a later delta, and clear it.
+
+        Called by the serving layer once the stream finishes, so held-back
+        text is not lost when no further delta arrives.
+        """
+        return None
+
     def adjust_request(
         self, request: "ChatCompletionRequest | ResponsesRequest"
     ) -> "ChatCompletionRequest | ResponsesRequest":

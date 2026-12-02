@@ -24,6 +24,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 from vllm.entrypoints.openai.engine.protocol import (
+    DeltaMessage,
     ErrorResponse,
     RequestResponseMetadata,
 )
@@ -37,12 +38,13 @@ from vllm.entrypoints.serve.render.serving import OpenAIServingRender
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensPrompt
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.reasoning import ReasoningParser
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
-from vllm.tool_parsers import ToolParserManager
+from vllm.tool_parsers import ToolParser, ToolParserManager
 from vllm.v1.engine.async_llm import AsyncLLM
 
 GPT_OSS_MODEL_NAME = "openai/gpt-oss-20b"
@@ -1929,3 +1931,211 @@ class TestCreateRemainingArgsDelta:
         assert tc.type == "function"
         assert tc.function.name is None
         assert tc.function.arguments == '{"data": "value"}'
+
+
+class _HoldLastCharReasoningParser(ReasoningParser):
+    """Streams text as reasoning but holds back the last char of each delta
+    until the next delta (or end of stream). Reasoning ends at token 99."""
+
+    END_TOKEN_ID = 99
+
+    def __init__(self, tokenizer, *args, **kwargs):
+        super().__init__(tokenizer, *args, **kwargs)
+        self._held = ""
+
+    def is_reasoning_end(self, input_ids) -> bool:
+        return self.END_TOKEN_ID in input_ids
+
+    def extract_content_ids(self, input_ids):
+        return input_ids
+
+    def extract_reasoning(self, model_output, request):
+        return model_output, None
+
+    def extract_reasoning_streaming(self, previous_text, current_text, delta_text, *_):
+        text = self._held + delta_text
+        self._held, text = text[-1:], text[:-1]
+        return DeltaMessage(reasoning=text) if text else None
+
+    def flush_reasoning_streaming(self):
+        held, self._held = self._held, ""
+        return DeltaMessage(reasoning=held) if held else None
+
+
+class _HoldLastCharToolParser(ToolParser):
+    """Streams text as content but holds back the last char of each delta
+    until the next delta (or end of stream)."""
+
+    def __init__(self, tokenizer, tools=None):
+        super().__init__(tokenizer, tools)
+        self._held = ""
+
+    def extract_tool_calls_streaming(
+        self, previous_text, current_text, delta_text, *args, **kwargs
+    ):
+        text = self._held + delta_text
+        self._held, text = text[-1:], text[:-1]
+        return DeltaMessage(content=text) if text else None
+
+    def flush_tool_calls_streaming(self):
+        held, self._held = self._held, ""
+        return DeltaMessage(content=held) if held else None
+
+
+_FLUSH_TEST_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"location": {"type": "string"}},
+            },
+        },
+    }
+]
+
+
+def _streaming_chat_request(**kwargs) -> ChatCompletionRequest:
+    return ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        **kwargs,
+    )
+
+
+async def _stream_chat_steps(
+    serving_chat: OpenAIServingChat,
+    req: ChatCompletionRequest,
+    steps: list[tuple[str, list[int]]],
+    reasoning_parser: ReasoningParser | None,
+    tokenizer: Any = None,
+) -> ChatCompletionResponse:
+    """Run the streaming generator over (delta_text, token_ids) steps; the
+    last step carries finish_reason="stop"."""
+
+    async def result_generator():
+        for n, (text, token_ids) in enumerate(steps):
+            finished = n == len(steps) - 1
+            yield RequestOutput(
+                request_id=req.request_id,
+                prompt=None,
+                prompt_token_ids=[],
+                prompt_logprobs=None,
+                outputs=[
+                    CompletionOutput(
+                        index=0,
+                        text=text,
+                        token_ids=token_ids,
+                        cumulative_logprob=None,
+                        logprobs=None,
+                        finish_reason="stop" if finished else None,
+                    )
+                ],
+                finished=finished,
+            )
+
+    return await accumulate_streaming_response(
+        serving_chat.chat_completion_stream_generator(
+            request=req,
+            result_generator=result_generator(),
+            request_id=req.request_id,
+            model_name=req.model,
+            conversation=[],
+            tokenizer=tokenizer or MagicMock(),
+            request_metadata=RequestResponseMetadata(
+                request_id=req.request_id, model_name=req.model
+            ),
+            reasoning_parser=reasoning_parser,
+        )
+    )
+
+
+@pytest.fixture()
+def parser_serving_chat() -> OpenAIServingChat:
+    mock_engine = MagicMock(spec=AsyncLLM)
+    mock_engine.errored = False
+    mock_engine.model_config = MockModelConfig()
+    mock_engine.input_processor = MagicMock()
+    mock_engine.io_processor = MagicMock()
+    mock_engine.renderer = _build_renderer(mock_engine.model_config)
+    chat = _build_serving_chat(mock_engine)
+    chat.enable_auto_tools = True
+    return chat
+
+
+class TestServingChatStreamingFlush:
+    """Text a streaming parser holds back must be flushed when the stream
+    finishes, in every streaming branch that uses a parser."""
+
+    @pytest.fixture(autouse=True)
+    def _tool_parser(self, parser_serving_chat):
+        parser_serving_chat.tool_parser = _HoldLastCharToolParser
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool_kwargs",
+        [
+            pytest.param({}, id="reasoning_only"),
+            pytest.param({"tools": _FLUSH_TEST_TOOLS}, id="auto_tools"),
+            pytest.param(
+                {"tools": _FLUSH_TEST_TOOLS, "tool_choice": "required"},
+                id="required",
+            ),
+            pytest.param(
+                {
+                    "tools": _FLUSH_TEST_TOOLS,
+                    "tool_choice": {
+                        "type": "function",
+                        "function": {"name": "get_weather"},
+                    },
+                },
+                id="named",
+            ),
+        ],
+    )
+    async def test_reasoning_parser_flushed_at_finish(
+        self, parser_serving_chat, tool_kwargs
+    ):
+        reasoning_parser = _HoldLastCharReasoningParser(MagicMock())
+        steps = [("Let", [1]), (" me", [2]), (" think", [3])]
+
+        response = await _stream_chat_steps(
+            parser_serving_chat,
+            _streaming_chat_request(**tool_kwargs),
+            steps,
+            reasoning_parser,
+        )
+
+        assert response.choices[0].message.reasoning == "Let me think"
+
+    @pytest.mark.asyncio
+    async def test_tool_parser_flushed_at_finish(self, parser_serving_chat):
+        steps = [("Hello", [1]), (" there", [2]), (" <", [3])]
+
+        response = await _stream_chat_steps(
+            parser_serving_chat,
+            _streaming_chat_request(tools=_FLUSH_TEST_TOOLS),
+            steps,
+            None,
+        )
+
+        assert response.choices[0].message.content == "Hello there <"
+
+    @pytest.mark.asyncio
+    async def test_tool_parser_flushed_at_finish_after_reasoning(
+        self, parser_serving_chat
+    ):
+        reasoning_parser = _HoldLastCharReasoningParser(MagicMock())
+        end = _HoldLastCharReasoningParser.END_TOKEN_ID
+        steps = [("Hmm", [1]), ("", [end]), ("Hello", [2]), (" there", [3])]
+
+        response = await _stream_chat_steps(
+            parser_serving_chat,
+            _streaming_chat_request(tools=_FLUSH_TEST_TOOLS),
+            steps,
+            reasoning_parser,
+        )
+
+        assert response.choices[0].message.content == "Hello there"

@@ -807,6 +807,11 @@ class OpenAIServingChat(OpenAIServing):
                                     delta_message.content = None
                                 else:
                                     current_text = ""
+                            elif output.finish_reason is not None:
+                                delta_message = self._merge_delta_messages(
+                                    delta_message,
+                                    reasoning_parser.flush_reasoning_streaming(),
+                                )
                         else:
                             # Just to add remaining `content`
                             if reasoning_parser:
@@ -880,6 +885,11 @@ class OpenAIServingChat(OpenAIServing):
                                 else:
                                     # reasoning ended
                                     current_text = ""
+                            elif output.finish_reason is not None:
+                                delta_message = self._merge_delta_messages(
+                                    delta_message,
+                                    reasoning_parser.flush_reasoning_streaming(),
+                                )
 
                         else:
                             # either finished reasoning or no reasoning at all
@@ -945,6 +955,11 @@ class OpenAIServingChat(OpenAIServing):
                                         delta_message.content = None
                                     else:
                                         current_text = ""
+                                elif output.finish_reason is not None:
+                                    delta_message = self._merge_delta_messages(
+                                        delta_message,
+                                        reasoning_parser.flush_reasoning_streaming(),
+                                    )
 
                         # handle tool calls only after reasoning is done,
                         if reasoning_end_arr[i]:
@@ -968,6 +983,11 @@ class OpenAIServingChat(OpenAIServing):
                                 delta_token_ids=delta_token_ids,
                                 request=request,
                             )
+                            if output.finish_reason is not None:
+                                delta_message = self._merge_delta_messages(
+                                    delta_message,
+                                    tool_parser.flush_tool_calls_streaming(),
+                                )
                             if delta_message and delta_message.tool_calls:
                                 tools_streamed[i] = True
                     # when only tool calls
@@ -982,6 +1002,10 @@ class OpenAIServingChat(OpenAIServing):
                             delta_token_ids=output.token_ids,
                             request=request,
                         )
+                        if output.finish_reason is not None:
+                            delta_message = self._merge_delta_messages(
+                                delta_message, tool_parser.flush_tool_calls_streaming()
+                            )
                         if delta_message and delta_message.tool_calls:
                             tools_streamed[i] = True
 
@@ -1004,6 +1028,11 @@ class OpenAIServingChat(OpenAIServing):
                                     output.token_ids,
                                 )
                             )
+                            if output.finish_reason is not None:
+                                delta_message = self._merge_delta_messages(
+                                    delta_message,
+                                    reasoning_parser.flush_reasoning_streaming(),
+                                )
                     # handle streaming just a content delta
                     else:
                         delta_message = DeltaMessage(content=delta_text)
@@ -1779,6 +1808,25 @@ class OpenAIServingChat(OpenAIServing):
             and delta_message.tool_calls[0].function
             and delta_message.tool_calls[0].function.arguments is not None
         )
+
+    @staticmethod
+    def _merge_delta_messages(
+        delta_message: DeltaMessage | None, flushed: DeltaMessage | None
+    ) -> DeltaMessage | None:
+        """Append text a parser flushed at end of stream to this delta."""
+        if flushed is None:
+            return delta_message
+        if delta_message is None:
+            return flushed
+        if flushed.reasoning:
+            delta_message.reasoning = (
+                delta_message.reasoning or ""
+            ) + flushed.reasoning
+        if flushed.content:
+            delta_message.content = (delta_message.content or "") + flushed.content
+        if flushed.tool_calls:
+            delta_message.tool_calls = delta_message.tool_calls + flushed.tool_calls
+        return delta_message
 
     @staticmethod
     def _create_remaining_args_delta(
