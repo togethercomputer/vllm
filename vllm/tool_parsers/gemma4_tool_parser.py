@@ -33,9 +33,6 @@ from vllm.entrypoints.openai.engine.protocol import (
     FunctionCall,
     ToolCall,
 )
-from vllm.entrypoints.openai.responses.protocol import (
-    ResponsesRequest,
-)
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
@@ -419,9 +416,7 @@ class Gemma4ToolParser(ToolParser):
                         # At a block boundary: strip a bare "thought\n"
                         # label (buffered across deltas).
                         self._content_label_buf += segment
-                        if self._content_label_buf.startswith(
-                            self._THOUGHT_LABEL
-                        ):
+                        if self._content_label_buf.startswith(self._THOUGHT_LABEL):
                             remainder = self._content_label_buf[
                                 len(self._THOUGHT_LABEL) :
                             ]
@@ -438,15 +433,11 @@ class Gemma4ToolParser(ToolParser):
                 else:
                     self._channel_label_buf += segment
                     if self._channel_label_buf.startswith(self._THOUGHT_LABEL):
-                        remainder = self._channel_label_buf[
-                            len(self._THOUGHT_LABEL) :
-                        ]
+                        remainder = self._channel_label_buf[len(self._THOUGHT_LABEL) :]
                         if remainder:
                             reasoning_parts.append(remainder)
                         self._channel_label_buf = None
-                    elif not self._THOUGHT_LABEL.startswith(
-                        self._channel_label_buf
-                    ):
+                    elif not self._THOUGHT_LABEL.startswith(self._channel_label_buf):
                         reasoning_parts.append(self._channel_label_buf)
                         self._channel_label_buf = None
 
@@ -456,9 +447,7 @@ class Gemma4ToolParser(ToolParser):
             return None
         return DeltaMessage(reasoning=reasoning or None, content=content or None)
 
-    def adjust_request(
-        self, request: ChatCompletionRequest | ResponsesRequest
-    ) -> ChatCompletionRequest | ResponsesRequest:
+    def adjust_request(self, request: ChatCompletionRequest) -> ChatCompletionRequest:
         request = super().adjust_request(request)
         if (
             isinstance(request, ChatCompletionRequest)

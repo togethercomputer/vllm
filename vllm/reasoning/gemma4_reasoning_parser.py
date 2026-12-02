@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
+
+import regex as re
 
 from vllm.entrypoints.openai.engine.protocol import DeltaMessage
 from vllm.reasoning.basic_parsers import BaseThinkingReasoningParser
@@ -262,15 +263,11 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
                         # label (buffered across deltas).
                         self._content_label_buf += segment
                         if self._content_label_buf.startswith(_THOUGHT_PREFIX):
-                            remainder = self._content_label_buf[
-                                len(_THOUGHT_PREFIX) :
-                            ]
+                            remainder = self._content_label_buf[len(_THOUGHT_PREFIX) :]
                             if remainder:
                                 content_parts.append(remainder)
                             self._content_label_buf = None
-                        elif not _THOUGHT_PREFIX.startswith(
-                            self._content_label_buf
-                        ):
+                        elif not _THOUGHT_PREFIX.startswith(self._content_label_buf):
                             content_parts.append(self._content_label_buf)
                             self._content_label_buf = None
                 elif self._label_buf is None:
