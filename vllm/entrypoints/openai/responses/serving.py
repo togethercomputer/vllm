@@ -107,6 +107,7 @@ from vllm.entrypoints.openai.responses.utils import (
     construct_tool_dicts,
     extract_tool_types,
 )
+from vllm.entrypoints.openai.utils import merge_delta_messages
 from vllm.entrypoints.serve.render.serving import OpenAIServingRender
 from vllm.entrypoints.utils import get_max_tokens
 from vllm.exceptions import VLLMValidationError
@@ -1348,6 +1349,9 @@ class OpenAIServingResponses(OpenAIServing):
         if self.parser and self.parser.tool_parser_cls:
             tool_parser = self.parser.tool_parser_cls(tokenizer, request.tools)
         reasoning_ended = False
+        # Token ids show reasoning ended, but its text may still be held
+        # back by the detokenizer (see is_reasoning_text_pending).
+        reasoning_end_pending = False
         tool_call_text_started = False
         previous_text = ""
         previous_token_ids: list[int] = []
@@ -1371,7 +1375,11 @@ class OpenAIServingResponses(OpenAIServing):
                 current_text = previous_text + delta_text
                 current_token_ids = previous_token_ids + delta_token_ids
 
+                finished = output.finish_reason is not None
                 if reasoning_parser and tool_parser:
+                    # Reasoning parsed in the same chunk as the handoff to the
+                    # tool parser.
+                    handoff_delta_message: DeltaMessage | None = None
                     if prompt_is_reasoning_end:
                         reasoning_ended = True
                     if not reasoning_ended:
@@ -1383,16 +1391,38 @@ class OpenAIServingResponses(OpenAIServing):
                             current_token_ids=current_token_ids,
                             delta_token_ids=delta_token_ids,
                         )
-                        if reasoning_parser.is_reasoning_end(delta_token_ids):
+                        ended_in_delta = reasoning_parser.is_reasoning_end(
+                            delta_token_ids
+                        )
+                        if ended_in_delta:
+                            reasoning_end_pending = True
+                        if reasoning_end_pending and not (
+                            reasoning_parser.is_reasoning_text_pending(
+                                current_text, current_token_ids
+                            )
+                        ):
                             reasoning_ended = True
+                            delta_message = merge_delta_messages(
+                                delta_message,
+                                reasoning_parser.flush_reasoning_streaming(),
+                            )
+                            # A deferred handoff no longer has the end token
+                            # in this chunk's ids.
                             current_token_ids = reasoning_parser.extract_content_ids(
-                                delta_token_ids
+                                delta_token_ids if ended_in_delta else current_token_ids
                             )
                             if delta_message and delta_message.content:
                                 current_text = delta_message.content
                                 delta_message.content = None
                             else:
                                 current_text = ""
+                            if delta_message and delta_message.reasoning:
+                                handoff_delta_message = delta_message
+                        elif finished:
+                            delta_message = merge_delta_messages(
+                                delta_message,
+                                reasoning_parser.flush_reasoning_streaming(),
+                            )
 
                     if reasoning_ended:
                         if not tool_call_text_started:
@@ -1411,6 +1441,13 @@ class OpenAIServingResponses(OpenAIServing):
                             delta_token_ids=delta_token_ids,
                             request=request,  # type: ignore[arg-type]
                         )
+                        if finished:
+                            delta_message = merge_delta_messages(
+                                delta_message, tool_parser.flush_tool_calls_streaming()
+                            )
+                        delta_message = merge_delta_messages(
+                            handoff_delta_message, delta_message
+                        )
                 elif reasoning_parser:
                     delta_message = reasoning_parser.extract_reasoning_streaming(
                         previous_text=previous_text,
@@ -1420,6 +1457,10 @@ class OpenAIServingResponses(OpenAIServing):
                         current_token_ids=current_token_ids,
                         delta_token_ids=delta_token_ids,
                     )
+                    if finished:
+                        delta_message = merge_delta_messages(
+                            delta_message, reasoning_parser.flush_reasoning_streaming()
+                        )
                 elif tool_parser:
                     delta_message = tool_parser.extract_tool_calls_streaming(
                         previous_text=previous_text,
@@ -1430,6 +1471,10 @@ class OpenAIServingResponses(OpenAIServing):
                         delta_token_ids=delta_token_ids,
                         request=request,  # type: ignore[arg-type]
                     )
+                    if finished:
+                        delta_message = merge_delta_messages(
+                            delta_message, tool_parser.flush_tool_calls_streaming()
+                        )
                 else:
                     delta_message = DeltaMessage(
                         content=output.text,

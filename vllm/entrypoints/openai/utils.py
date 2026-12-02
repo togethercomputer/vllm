@@ -10,6 +10,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionResponseChoice,
     ChatCompletionResponseStreamChoice,
 )
+from vllm.entrypoints.openai.engine.protocol import DeltaMessage
 
 # Used internally
 _ChatCompletionResponseChoiceT = TypeVar(
@@ -47,3 +48,21 @@ async def validate_json_request(raw_request: Request):
         raise RequestValidationError(
             errors=["Unsupported Media Type: Only 'application/json' is allowed"]
         )
+
+
+def merge_delta_messages(
+    delta_message: DeltaMessage | None, later: DeltaMessage | None
+) -> DeltaMessage | None:
+    """Append the reasoning, content and tool calls of ``later`` (parsed after
+    ``delta_message`` within the same streamed chunk) to ``delta_message``."""
+    if later is None:
+        return delta_message
+    if delta_message is None:
+        return later
+    if later.reasoning:
+        delta_message.reasoning = (delta_message.reasoning or "") + later.reasoning
+    if later.content:
+        delta_message.content = (delta_message.content or "") + later.content
+    if later.tool_calls:
+        delta_message.tool_calls = delta_message.tool_calls + later.tool_calls
+    return delta_message

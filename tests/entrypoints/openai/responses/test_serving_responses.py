@@ -21,6 +21,7 @@ from openai.types.responses.tool import (
 )
 
 import vllm.envs as envs
+from tests.reasoning.utils import stop_holdback_deltas
 from vllm.entrypoints.mcp.tool_server import ToolServer
 from vllm.entrypoints.openai.engine.protocol import (
     DeltaMessage,
@@ -39,7 +40,9 @@ from vllm.entrypoints.openai.responses.streaming_events import (
 )
 from vllm.inputs import tokens_input
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.reasoning.gemma4_reasoning_parser import Gemma4ReasoningParser
 from vllm.sampling_params import SamplingParams
+from vllm.tool_parsers.gemma4_tool_parser import Gemma4ToolParser
 
 
 class MockConversationContext(ConversationContext):
@@ -877,3 +880,66 @@ class TestStreamingReasoningToContentTransition:
         ]
         assert len(item_done_events) == 1
         assert isinstance(item_done_events[0].item, ResponseReasoningItem)
+
+
+class TestStreamingGemma4StopHoldback:
+    """MLE-10136: while stop strings are active the detokenizer holds back
+    the tail of the text, splitting Gemma4 channel markers across deltas.
+    Parsers buffer the split marker and must be flushed at end of stream."""
+
+    VOCAB = {
+        "<|channel>": 100,
+        "<channel|>": 101,
+        "<|turn>": 102,
+        "<|tool_call>": 103,
+        "<|tool_response>": 104,
+        "<tool_call|>": 105,
+    }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_tool_parser", [False, True])
+    @pytest.mark.parametrize("stop_len", [0, 3, 5, 10, 13])
+    async def test_gemma4_stop_holdback(self, monkeypatch, stop_len, with_tool_parser):
+        monkeypatch.setattr(envs, "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
+        serving = _make_serving_instance_with_reasoning()
+        serving.parser = MagicMock()
+        serving.parser.reasoning_parser_cls = Gemma4ReasoningParser
+        serving.parser.tool_parser_cls = Gemma4ToolParser if with_tool_parser else None
+        tokenizer = MagicMock()
+        tokenizer.get_vocab.return_value = self.VOCAB
+
+        token_texts = ["<|channel>", "thought", "\n", "ok", ".", "<channel|>"]
+        token_texts += ["Use", " <"]
+        deltas = stop_holdback_deltas(token_texts, stop_len)
+        contexts = [
+            _make_simple_context_with_output(d, [self.VOCAB.get(t, 1)])
+            for d, t in zip(deltas, token_texts)
+        ]
+        contexts[-1].last_output.outputs[0].finish_reason = "stop"
+
+        async def result_generator():
+            for ctx in contexts:
+                yield ctx
+
+        _identity_increment._counter = 0  # type: ignore
+        events = [
+            event
+            async for event in serving._process_simple_streaming_events(
+                request=ResponsesRequest(input="hi", tools=[], stream=True),
+                sampling_params=SamplingParams(max_tokens=64),
+                result_generator=result_generator(),
+                context=SimpleContext(),
+                model_name="test-model",
+                tokenizer=tokenizer,
+                request_metadata=RequestResponseMetadata(request_id="req"),
+                created_time=0,
+                _increment_sequence_number_and_return=_identity_increment,
+            )
+        ]
+
+        reasoning = "".join(
+            e.delta for e in events if isinstance(e, ResponseReasoningTextDeltaEvent)
+        )
+        text = "".join(e.delta for e in events if isinstance(e, ResponseTextDeltaEvent))
+        assert reasoning == "ok."
+        assert text == "Use <"

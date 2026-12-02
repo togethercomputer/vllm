@@ -1798,6 +1798,32 @@ async def test_tool_choice_validation_without_parser():
     assert "--tool-call-parser" in response_named.error.message
 
 
+@pytest.mark.parametrize(
+    "tool_list, arguments",
+    [
+        ('[{"name": "get_weather", "parameters": {}}]', "{}"),
+        ('[{"name": "f", "parameters": {"a": {"b": 1}}}]', '{"a": {"b": 1}}'),
+    ],
+)
+def test_required_streaming_whole_tool_list_in_one_delta(tool_list, arguments):
+    """The arguments must stop at the end of the tool object even when the
+    object was opened in the same delta (no earlier text to count from)."""
+    serving_chat = OpenAIServingChat.__new__(OpenAIServingChat)
+    serving_chat.tool_call_id_type = "random"
+
+    delta_message, function_name_returned = (
+        serving_chat.extract_tool_call_required_streaming(
+            previous_text="",
+            current_text=tool_list,
+            delta_text=tool_list,
+            function_name_returned=False,
+        )
+    )
+
+    assert function_name_returned
+    assert delta_message.tool_calls[0].function.arguments == arguments
+
+
 class TestCreateRemainingArgsDelta:
     """Tests for _create_remaining_args_delta helper function.
 
@@ -1935,6 +1961,29 @@ class TestCreateRemainingArgsDelta:
         assert tc.type == "function"
         assert tc.function.name is None
         assert tc.function.arguments == '{"data": "value"}'
+
+    def test_preserves_reasoning_and_content(self):
+        """Text flushed onto the finish chunk must survive the rewrite."""
+        from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+        from vllm.entrypoints.openai.engine.protocol import (
+            DeltaFunctionCall,
+            DeltaMessage,
+            DeltaToolCall,
+        )
+
+        original_delta = DeltaMessage(
+            reasoning="tail",
+            content="<",
+            tool_calls=[DeltaToolCall(index=0, function=DeltaFunctionCall(name="f"))],
+        )
+
+        result = OpenAIServingChat._create_remaining_args_delta(
+            original_delta, '{"a": 1}', 0
+        )
+
+        assert result.reasoning == "tail"
+        assert result.content == "<"
+        assert result.tool_calls[0].function.arguments == '{"a": 1}'
 
 
 class _HoldLastCharReasoningParser(ReasoningParser):
@@ -2221,21 +2270,41 @@ class TestServingChatGemma4StopHoldback:
     _NAMED = {"type": "function", "function": {"name": "get_weather"}}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("stop_len", [0, 1, 4, 9, 10, 11, 20, 40])
+    @pytest.mark.parametrize("stop_len", [0, 1, 4, 5, 9, 10, 11, 13, 20, 23, 40, 50])
     @pytest.mark.parametrize(
-        "tool_kwargs, answer_tokens, content, tool_call",
+        "tool_kwargs, answer_tokens, reasoning, content, tool_call",
         [
             pytest.param(
                 {"tools": _FLUSH_TEST_TOOLS},
                 ["Paris", " it", " is", "."],
+                "The user asks.",
                 "Paris it is.",
                 None,
                 id="auto_answer",
             ),
             pytest.param(
                 {"tools": _FLUSH_TEST_TOOLS},
+                ["<|channel>", "thought", "\n", " More", ".", "<channel|>"]
+                + ["Final", "."],
+                "The user asks. More.",
+                "Final.",
+                None,
+                id="auto_two_thought_blocks",
+            ),
+            pytest.param(
+                {"tools": _FLUSH_TEST_TOOLS},
+                ["<|channel>", "thought", "\n", " Understanding", " the", " question"]
+                + [" more", ".", "<channel|>", "Final", "."],
+                "The user asks. Understanding the question more.",
+                "Final.",
+                None,
+                id="auto_two_thought_blocks_long",
+            ),
+            pytest.param(
+                {"tools": _FLUSH_TEST_TOOLS},
                 ["<|tool_call>", "call", ":", "get_weather", "{", "location", ":"]
                 + ['<|"|>', "Paris", '<|"|>', "}", "<tool_call|>"],
+                "The user asks.",
                 "",
                 ("get_weather", {"location": "Paris"}),
                 id="auto_tool_call",
@@ -2244,16 +2313,35 @@ class TestServingChatGemma4StopHoldback:
                 {"tools": _FLUSH_TEST_TOOLS, "tool_choice": "required"},
                 ['[{"', "name", '":', ' "', "get_weather", '",', ' "parameters', '":']
                 + [' {"', "location", '":', ' "', "Paris", '"}', "}]"],
+                "The user asks.",
                 "",
                 ("get_weather", {"location": "Paris"}),
                 id="required",
             ),
             pytest.param(
+                {"tools": _FLUSH_TEST_TOOLS, "tool_choice": "required"},
+                ['[{"', "name", '":', ' "', "get_weather", '",', ' "parameters', '":']
+                + [" {}", "}]"],
+                "The user asks.",
+                "",
+                ("get_weather", {}),
+                id="required_no_args",
+            ),
+            pytest.param(
                 {"tools": _FLUSH_TEST_TOOLS, "tool_choice": _NAMED},
                 ['{"', "location", '":', ' "', "Paris", '"}'],
+                "The user asks.",
                 "",
                 ("get_weather", {"location": "Paris"}),
                 id="named",
+            ),
+            pytest.param(
+                {"tools": _FLUSH_TEST_TOOLS, "tool_choice": _NAMED},
+                ["{", "}"],
+                "The user asks.",
+                "",
+                ("get_weather", {}),
+                id="named_no_args",
             ),
         ],
     )
@@ -2263,6 +2351,7 @@ class TestServingChatGemma4StopHoldback:
         parser_serving_chat,
         tool_kwargs,
         answer_tokens,
+        reasoning,
         content,
         tool_call,
         stop_len,
@@ -2270,15 +2359,14 @@ class TestServingChatGemma4StopHoldback:
         """The handoff from the reasoning parser to tool parsing is driven by
         token ids, which the detokenizer does not hold back; the reasoning
         tail and the <channel|> text can still be in flight at that point."""
-        known_limitation = {
-            "auto_tool_call-40": "Gemma4ToolParser drops a tool call whose "
-            "start and end markers arrive in the same delta",
-            "named-40": "named tool_choice only streams text handed off by the "
-            "reasoning parser on the next delta, so a handoff on the final "
-            "delta loses the arguments",
-        }.get(request.node.callspec.id)
-        if known_limitation:
-            request.applymarker(pytest.mark.xfail(reason=known_limitation, strict=True))
+        if request.node.callspec.id in ("auto_tool_call-40", "auto_tool_call-50"):
+            request.applymarker(
+                pytest.mark.xfail(
+                    reason="Gemma4ToolParser never sends the function name when "
+                    "the '{' after it and <tool_call|> arrive in the same delta",
+                    strict=True,
+                )
+            )
         parser_serving_chat.tool_parser = Gemma4ToolParser
         steps = _gemma4_stop_holdback_steps(self._THOUGHT + answer_tokens, stop_len)
 
@@ -2291,7 +2379,7 @@ class TestServingChatGemma4StopHoldback:
         )
 
         message = response.choices[0].message
-        assert message.reasoning == "The user asks."
+        assert message.reasoning == reasoning
         assert (message.content or "") == content
         if tool_call is None:
             assert not message.tool_calls
@@ -2299,3 +2387,138 @@ class TestServingChatGemma4StopHoldback:
             assert len(message.tool_calls) == 1
             function = message.tool_calls[0].function
             assert (function.name, json.loads(function.arguments)) == tool_call
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_len", [0, 2, 5])
+    async def test_text_after_tool_call_kept_on_finish_chunk(
+        self, parser_serving_chat, stop_len
+    ):
+        """Text flushed on the finish chunk must survive the remaining-
+        arguments rewrite of that chunk."""
+        parser_serving_chat.tool_parser = Gemma4ToolParser
+        token_texts = ["<|tool_call>", "call", ":", "f", "{", "a", ":", "1", "}"]
+        token_texts += ["<tool_call|>", "<"]
+
+        response = await _stream_chat_steps(
+            parser_serving_chat,
+            _streaming_chat_request(tools=_FLUSH_TEST_TOOLS),
+            _gemma4_stop_holdback_steps(token_texts, stop_len),
+            None,
+            tokenizer=_gemma4_tokenizer(),
+        )
+
+        message = response.choices[0].message
+        assert message.content == "<"
+        assert [
+            (tc.function.name, tc.function.arguments) for tc in message.tool_calls
+        ] == [("f", '{"a": 1}')]
+
+    @pytest.mark.asyncio
+    async def test_handoff_reasoning_kept_on_finish_chunk(self, parser_serving_chat):
+        """Reasoning parsed in the chunk that hands off to the tool parser
+        must not be replaced by the tool parser's output."""
+        parser_serving_chat.tool_parser = Gemma4ToolParser
+        steps = [
+            ("<|channel>thought\nPlan", [100, 1, 1, 1]),
+            (".<channel|><|tool_call>call:f{", [1, 101, 103, 1, 1, 1, 1]),
+        ]
+
+        response = await _stream_chat_steps(
+            parser_serving_chat,
+            _streaming_chat_request(tools=_FLUSH_TEST_TOOLS),
+            steps,
+            Gemma4ReasoningParser(_gemma4_tokenizer()),
+            tokenizer=_gemma4_tokenizer(),
+        )
+
+        assert response.choices[0].message.reasoning == "Plan."
+
+    @pytest.mark.asyncio
+    async def test_deferred_handoff_passes_content_token_ids(self, parser_serving_chat):
+        seen_token_ids: list[list[int]] = []
+
+        class _RecordingToolParser(Gemma4ToolParser):
+            def extract_tool_calls_streaming(self, *args, **kwargs):
+                seen_token_ids.append(list(kwargs["current_token_ids"]))
+                return super().extract_tool_calls_streaming(*args, **kwargs)
+
+        parser_serving_chat.tool_parser = _RecordingToolParser
+        token_texts = ["<|channel>", "thought", "\n", "Hi", "<channel|>"]
+        token_texts += ["Paris", " is", " nice", "."]
+        token_ids = [100, 10, 11, 12, 101, 201, 202, 203, 204]
+        deltas = stop_holdback_deltas(token_texts, 10)
+
+        response = await _stream_chat_steps(
+            parser_serving_chat,
+            _streaming_chat_request(tools=_FLUSH_TEST_TOOLS),
+            [(d, [t]) for d, t in zip(deltas, token_ids)],
+            Gemma4ReasoningParser(_gemma4_tokenizer()),
+            tokenizer=_gemma4_tokenizer(),
+        )
+
+        assert response.choices[0].message.content == "Paris is nice."
+        assert seen_token_ids[-1] == [201, 202, 203, 204]
+
+
+class _ContentAtEndReasoningParser(_HoldLastCharReasoningParser):
+    """Returns the chunk that carries the end token as content only."""
+
+    def extract_reasoning_streaming(
+        self, previous_text, current_text, delta_text, *ids
+    ):
+        if self.END_TOKEN_ID in ids[-1]:
+            return DeltaMessage(content=delta_text)
+        return DeltaMessage(reasoning=delta_text)
+
+
+@pytest.mark.asyncio
+async def test_handoff_without_reasoning_sends_no_empty_chunk(parser_serving_chat):
+    """A handoff chunk whose text all goes to a tool parser that is not ready
+    to emit yet must not produce an empty delta chunk."""
+    parser_serving_chat.tool_parser = _HoldLastCharToolParser
+    end = _ContentAtEndReasoningParser.END_TOKEN_ID
+    req = _streaming_chat_request(tools=_FLUSH_TEST_TOOLS)
+
+    async def result_generator():
+        for n, (text, ids) in enumerate([("Hmm", [1]), ("x", [end]), ("yz", [2])]):
+            yield RequestOutput(
+                request_id=req.request_id,
+                prompt=None,
+                prompt_token_ids=[],
+                prompt_logprobs=None,
+                outputs=[
+                    CompletionOutput(
+                        index=0,
+                        text=text,
+                        token_ids=ids,
+                        cumulative_logprob=None,
+                        logprobs=None,
+                        finish_reason="stop" if n == 2 else None,
+                    )
+                ],
+                finished=n == 2,
+            )
+
+    chunks = [
+        json.loads(line[len("data: ") :])
+        async for line in parser_serving_chat.chat_completion_stream_generator(
+            request=req,
+            result_generator=result_generator(),
+            request_id=req.request_id,
+            model_name=req.model,
+            conversation=[],
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(
+                request_id=req.request_id, model_name=req.model
+            ),
+            reasoning_parser=_ContentAtEndReasoningParser(MagicMock()),
+        )
+        if line.startswith("data: {")
+    ]
+
+    deltas = [c["choices"][0]["delta"] for c in chunks if c["choices"]]
+    assert deltas == [
+        {"role": "assistant", "content": ""},
+        {"reasoning": "Hmm"},
+        {"content": "xyz"},
+    ]
