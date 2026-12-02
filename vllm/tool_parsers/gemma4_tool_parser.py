@@ -380,6 +380,9 @@ class Gemma4ToolParser(ToolParser):
         # boundaries (stream start / right after <channel|>) so the bare
         # label can be stripped; None = past the boundary.
         self._content_label_buf: str | None = ""
+        # Upstream text as of the last streaming call; tells the end-of-
+        # stream flush whether buffered text belongs to a tool call.
+        self._last_current_text = ""
 
     # ------------------------------------------------------------------
     # Thinking-channel routing for content deltas
@@ -474,21 +477,31 @@ class Gemma4ToolParser(ToolParser):
         """Buffer incoming delta text to handle multi-token special sequences.
 
         Accumulates partial tokens that could be the start of
-        ``<|tool_call>`` or ``<tool_call|>`` and only flushes them
-        when the complete sequence is recognized or the sequence breaks.
+        ``<|tool_call>``, ``<tool_call|>``, ``<|channel>`` or ``<channel|>``
+        and only flushes them when the complete sequence is recognized or
+        the sequence breaks.
 
         This prevents partial special tokens (e.g., ``<|tool``) from being
-        emitted prematurely as content text.
+        emitted prematurely as content text. Even single-token markers can
+        arrive split: while stop strings are active the detokenizer holds
+        back the last ``max(len(stop)) - 1`` characters, so a delta may end
+        mid-marker (e.g. ``<|chan`` + ``nel>thought``).
         """
         combined = self.buffered_delta_text + delta_text
+        special_tokens = (
+            TOOL_CALL_START,
+            TOOL_CALL_END,
+            self.channel_start_token,
+            self.channel_end_token,
+        )
 
         # Check if combined ends with a complete special token
-        if combined.endswith(TOOL_CALL_START) or combined.endswith(TOOL_CALL_END):
+        if combined.endswith(special_tokens):
             self.buffered_delta_text = ""
             return combined
 
         # Check if combined ends with a partial prefix of a special token
-        for tag in [TOOL_CALL_START, TOOL_CALL_END]:
+        for tag in special_tokens:
             for i in range(1, len(tag)):
                 if combined.endswith(tag[:i]):
                     self.buffered_delta_text = combined[-i:]
@@ -568,6 +581,7 @@ class Gemma4ToolParser(ToolParser):
     ) -> DeltaMessage | None:
         # Buffer delta text to handle multi-token special sequences
         delta_text = self._buffer_delta_text(delta_text)
+        self._last_current_text = current_text
         # Keep current_text from the upstream stream state. The buffered delta
         # is only for emission, and must not be stitched back into the
         # accumulated model text or normal content like "<div>" can be
@@ -590,6 +604,30 @@ class Gemma4ToolParser(ToolParser):
         except Exception:
             logger.exception("Error in Gemma4 streaming tool call extraction")
             return None
+
+    def flush_tool_calls_streaming(self) -> DeltaMessage | None:
+        """Emit content text still buffered when the stream ends.
+
+        Buffered text inside an unfinished tool call is dropped: tool-call
+        arguments are parsed from the accumulated text, not from deltas.
+        """
+        text, self.buffered_delta_text = self.buffered_delta_text, ""
+        current_text = self._last_current_text
+        if current_text.count(self.tool_call_start_token) > current_text.count(
+            self.tool_call_end_token
+        ):
+            text = ""
+        routed = self._route_channel_text(text) if text else None
+        reasoning = (routed.reasoning or "") if routed else ""
+        content = (routed.content or "") if routed else ""
+        # A label prefix that never completed is real text.
+        reasoning += self._channel_label_buf or ""
+        content += self._content_label_buf or ""
+        self._channel_label_buf = None
+        self._content_label_buf = None
+        if not reasoning and not content:
+            return None
+        return DeltaMessage(reasoning=reasoning or None, content=content or None)
 
     def _extract_streaming(
         self,
