@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
+
+import regex as re
 
 from vllm.entrypoints.openai.engine.protocol import DeltaMessage
 from vllm.reasoning.basic_parsers import BaseThinkingReasoningParser
@@ -55,7 +56,8 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
     ``reasoning`` and outside to ``content``, strips the ``thought\\n`` role
     label at the start of every block (buffering across delta boundaries),
     and silently drops stray end markers. Multiple blocks per response and
-    multiple markers per delta are handled.
+    multiple markers per delta are handled, as are markers split across
+    deltas (see ``extract_reasoning_streaming``).
     """
 
     def __init__(self, tokenizer: TokenizerLike, *args, **kwargs):
@@ -71,6 +73,9 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
         # boundaries (stream start / right after <channel|>) so the bare
         # label can be stripped; None = past the boundary.
         self._content_label_buf: str | None = ""
+        # Trailing delta text that is a proper prefix of a channel marker,
+        # carried over and prepended to the next delta.
+        self._partial_marker: str = ""
         self.new_turn_token_id = self.vocab["<|turn>"]
         self.tool_call_token_id = self.vocab["<|tool_call>"]
         self.tool_response_token_id = self.vocab["<|tool_response>"]
@@ -117,6 +122,19 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
             if input_ids[i] == end_token_id:
                 return True
         return False
+
+    def is_reasoning_text_pending(
+        self, current_text: str, current_token_ids: Sequence[int]
+    ) -> bool:
+        # Each <channel|> token's text appears literally in the stream
+        # (skip_special_tokens=False), so fewer markers in the text than in
+        # the token ids means the detokenizer still holds back the end of a
+        # thought block. The ids may also show a further block already
+        # reopened, whose text must reach this parser too.
+        return not self.is_reasoning_end(current_token_ids) or (
+            current_token_ids.count(self.end_token_id)
+            > current_text.count(self.end_token)
+        )
 
     # ------------------------------------------------------------------
     # Non-streaming path
@@ -179,18 +197,52 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
         """Marker-driven streaming split of ``delta_text``.
 
         ``skip_special_tokens=False`` (forced by ``adjust_request``)
-        guarantees the channel markers appear literally in ``delta_text``,
-        and each marker is a single token so its text never splits across
-        deltas. The ``thought\\n`` role label is multi-token, so it is
-        buffered until it can be confirmed or ruled out.
+        guarantees the channel markers appear literally in the streamed
+        text. Each marker is a single token, but its text can still split
+        across deltas: while stop strings are active the detokenizer holds
+        back the last ``max(len(stop)) - 1`` characters, so a delta may end
+        mid-marker (e.g. ``<|chan`` + ``nel>thought``). Trailing text that
+        is a proper prefix of a marker is therefore carried over to the
+        next delta. The ``thought\\n`` role label is multi-token, so it is
+        likewise buffered until it can be confirmed or ruled out.
         """
         if not delta_text:
             return None
 
+        text = self._partial_marker + delta_text
+        hold = _partial_marker_len(text, (self.start_token, self.end_token))
+        self._partial_marker = text[len(text) - hold :]
+        text = text[: len(text) - hold]
+
         reasoning_parts: list[str] = []
         content_parts: list[str] = []
+        self._route_segments(text, reasoning_parts, content_parts)
+        return _to_delta_message(reasoning_parts, content_parts)
 
-        for segment in self._marker_re.split(delta_text):
+    def flush_reasoning_streaming(self) -> DeltaMessage | None:
+        """Emit text still buffered when the stream ends.
+
+        A held partial marker never completed, so it is literal text; an
+        unresolved ``thought\\n`` label prefix never completed either, so
+        it is real reasoning/content text (as in ``extract_reasoning``).
+        """
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
+        self._route_segments(self._partial_marker, reasoning_parts, content_parts)
+        self._partial_marker = ""
+        if self._label_buf:
+            reasoning_parts.append(self._label_buf)
+        if self._content_label_buf:
+            content_parts.append(self._content_label_buf)
+        self._label_buf = None
+        self._content_label_buf = None
+        return _to_delta_message(reasoning_parts, content_parts)
+
+    def _route_segments(
+        self, text: str, reasoning_parts: list[str], content_parts: list[str]
+    ) -> None:
+        """Advance the channel state machine over ``text``."""
+        for segment in self._marker_re.split(text):
             if segment == self.start_token:
                 self._in_thought = True
                 self._label_buf = ""
@@ -213,15 +265,11 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
                         # label (buffered across deltas).
                         self._content_label_buf += segment
                         if self._content_label_buf.startswith(_THOUGHT_PREFIX):
-                            remainder = self._content_label_buf[
-                                len(_THOUGHT_PREFIX) :
-                            ]
+                            remainder = self._content_label_buf[len(_THOUGHT_PREFIX) :]
                             if remainder:
                                 content_parts.append(remainder)
                             self._content_label_buf = None
-                        elif not _THOUGHT_PREFIX.startswith(
-                            self._content_label_buf
-                        ):
+                        elif not _THOUGHT_PREFIX.startswith(self._content_label_buf):
                             content_parts.append(self._content_label_buf)
                             self._content_label_buf = None
                 elif self._label_buf is None:
@@ -242,13 +290,25 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
                     # else: still a strict prefix of the label - keep
                     # buffering across deltas.
 
-        reasoning = "".join(reasoning_parts)
-        content = "".join(content_parts)
-        if not reasoning and not content:
-            return None
-        return DeltaMessage(
-            reasoning=reasoning or None, content=content or None
-        )
+
+def _to_delta_message(
+    reasoning_parts: list[str], content_parts: list[str]
+) -> DeltaMessage | None:
+    reasoning = "".join(reasoning_parts)
+    content = "".join(content_parts)
+    if not reasoning and not content:
+        return None
+    return DeltaMessage(reasoning=reasoning or None, content=content or None)
+
+
+def _partial_marker_len(text: str, markers: tuple[str, ...]) -> int:
+    """Length of the longest suffix of ``text`` that is a proper prefix of
+    one of ``markers`` (0 if none)."""
+    for n in range(min(len(text), max(map(len, markers)) - 1), 0, -1):
+        suffix = text[-n:]
+        if any(len(suffix) < len(m) and m.startswith(suffix) for m in markers):
+            return n
+    return 0
 
 
 def _strip_thought_label(text: str) -> str:

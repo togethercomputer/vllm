@@ -150,6 +150,39 @@ class ReasoningParser:
         previously been parsed and extracted (see constructor)
         """
 
+    def flush_reasoning_streaming(self) -> "DeltaMessage | None":
+        """
+        Return any text that `extract_reasoning_streaming` held back waiting
+        for a later delta, and clear it.
+
+        Called by the serving layer once the stream finishes, and when
+        streaming hands off from this parser to tool-call parsing, so
+        held-back text is not lost when no further delta reaches it.
+        """
+        return None
+
+    def is_reasoning_text_pending(
+        self, current_text: str, current_token_ids: Sequence[int]
+    ) -> bool:
+        """
+        Check whether streaming must stay with this parser although
+        `is_reasoning_end` already saw the end of reasoning in the token ids,
+        because the text that ends the reasoning has not been streamed yet.
+
+        Streamed text can lag behind token ids: while stop strings are
+        active the detokenizer holds back the tail of the output text. When
+        this returns True, the serving layer keeps routing deltas to this
+        parser instead of handing off to tool-call parsing, so the
+        remaining reasoning and end-marker text is parsed here.
+
+        Parameters:
+        current_text: str
+            The streamed output text so far.
+        current_token_ids: Sequence[int]
+            The output token ids so far.
+        """
+        return False
+
     def adjust_request(
         self, request: "ChatCompletionRequest | ResponsesRequest"
     ) -> "ChatCompletionRequest | ResponsesRequest":

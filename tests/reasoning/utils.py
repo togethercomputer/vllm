@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.engine.protocol import DeltaMessage
 from vllm.reasoning import ReasoningParser
+from vllm.sampling_params import SamplingParams
 from vllm.utils.mistral import is_mistral_tokenizer
+from vllm.v1.engine.detokenizer import BaseIncrementalDetokenizer
 
 
 class StreamingReasoningReconstructor:
@@ -155,3 +159,30 @@ def run_reasoning_extraction_streaming_mistral(
         previous_text = current_text
         previous_tokens = current_tokens
     return reconstructor
+
+
+class _ScriptedDetokenizer(BaseIncrementalDetokenizer):
+    """The real stop-string holdback logic over scripted token texts."""
+
+    def __init__(self, token_texts: list[str], stop: list[str] | None):
+        super().__init__(SimpleNamespace(sampling_params=SamplingParams(stop=stop)))
+        self._token_texts = token_texts
+
+    def decode_next(self, next_token_id: int) -> str:
+        return self._token_texts[len(self.token_ids) - 1]
+
+
+def stop_holdback_deltas(token_texts: list[str], stop_len: int) -> list[str]:
+    """One streamed delta per token, as the detokenizer produces them with a
+    never-matching stop string of ``stop_len`` chars: it holds back the last
+    ``stop_len - 1`` chars until the request finishes, so deltas can end in
+    the middle of a single token's text."""
+    stop = ["\u00a7" * stop_len] if stop_len else None
+    detok = _ScriptedDetokenizer(token_texts, stop)
+    deltas = []
+    for i in range(len(token_texts)):
+        detok.update([i], stop_terminated=False)
+        finished = i == len(token_texts) - 1
+        deltas.append(detok.get_next_output_text(finished, delta=True))
+    assert "".join(deltas) == "".join(token_texts)
+    return deltas

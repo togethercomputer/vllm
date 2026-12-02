@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.reasoning.utils import stop_holdback_deltas
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.tool_parsers.gemma4_tool_parser import (
     TOOL_CALL_END,
@@ -684,3 +685,143 @@ class TestStreamingExtraction:
         }
 
         assert args_text.count("replace_all") == 1
+
+
+# ---------------------------------------------------------------------------
+# Markers split across deltas by the detokenizer's stop-string holdback
+# ---------------------------------------------------------------------------
+
+_TOOL_CALL_TOKENS = [
+    TOOL_CALL_START,
+    "call",
+    ":",
+    "get_weather",
+    "{",
+    "location",
+    ":",
+    '<|"|>',
+    "Paris",
+    '<|"|>',
+    "}",
+    TOOL_CALL_END,
+]
+_WEATHER_CALL = ("get_weather", {"location": "Paris"})
+
+SPLIT_MARKER_CASES = [
+    pytest.param(
+        ["<|channel>", "thought", "\n", "The", " user", " asks", ".", "<channel|>"]
+        + ["Paris"],
+        "The user asks.",
+        "Paris",
+        None,
+        id="thought_then_answer",
+    ),
+    pytest.param(
+        ["<|channel>", "thought", "\n", "A", "<channel|>", "Mid", "<|channel>"]
+        + ["thought", "\n", "B", "<channel|>", "End"],
+        "AB",
+        "MidEnd",
+        None,
+        id="multiple_blocks",
+    ),
+    pytest.param(
+        ["<|channel>", "thought", "\n", "Check", "<channel|>"] + _TOOL_CALL_TOKENS,
+        "Check",
+        "",
+        _WEATHER_CALL,
+        id="thought_then_tool_call",
+    ),
+    pytest.param(
+        ["Let", " me", " check", "."] + _TOOL_CALL_TOKENS,
+        "",
+        "Let me check.",
+        _WEATHER_CALL,
+        id="content_then_tool_call",
+    ),
+    pytest.param(
+        ["<|channel>", "thought", "\n", "x", "<channel|>", "a", " <"],
+        "x",
+        "a <",
+        None,
+        id="answer_ends_with_lt",
+    ),
+    pytest.param(
+        ["<|channel>", "thought", "\n", "x", "<channel|>", "a", " <|"],
+        "x",
+        "a <|",
+        None,
+        id="answer_ends_with_lt_pipe",
+    ),
+]
+
+
+class TestStreamingStopHoldback:
+    """Channel and tool-call markers split across deltas (the detokenizer
+    holds back ``max(len(stop)) - 1`` chars while stop strings are active)
+    must stream exactly like unsplit markers."""
+
+    def _stream(self, parser, mock_request, deltas):
+        msgs = []
+        previous_text = ""
+        for delta in deltas:
+            current_text = previous_text + delta
+            msgs.append(
+                parser.extract_tool_calls_streaming(
+                    previous_text=previous_text,
+                    current_text=current_text,
+                    delta_text=delta,
+                    previous_token_ids=(),
+                    current_token_ids=(),
+                    delta_token_ids=(),
+                    request=mock_request,
+                )
+            )
+            previous_text = current_text
+        msgs.append(parser.flush_tool_calls_streaming())
+        msgs = [m for m in msgs if m is not None]
+
+        reasoning = "".join(m.reasoning or "" for m in msgs)
+        content = "".join(m.content or "" for m in msgs)
+        tool_calls = [tc for m in msgs for tc in m.tool_calls]
+        tool_call = None
+        if tool_calls:
+            name = next(tc.function.name for tc in tool_calls if tc.function.name)
+            args = "".join(tc.function.arguments or "" for tc in tool_calls)
+            tool_call = (name, json.loads(args))
+        return reasoning, content, tool_call
+
+    @pytest.mark.parametrize("stop_len", [0, 1, 2, 3, 4, 5, 9, 10, 11, 13, 20])
+    @pytest.mark.parametrize(
+        "token_texts, reasoning, content, tool_call", SPLIT_MARKER_CASES
+    )
+    def test_stop_holdback(
+        self,
+        mock_tokenizer,
+        mock_request,
+        token_texts,
+        reasoning,
+        content,
+        tool_call,
+        stop_len,
+    ):
+        deltas = stop_holdback_deltas(token_texts, stop_len)
+
+        got = self._stream(Gemma4ToolParser(mock_tokenizer), mock_request, deltas)
+
+        assert got == (reasoning, content, tool_call)
+        for text in got[:2]:
+            for fragment in ("<|chan", "channel", "nel>", "el|>", "tool_call"):
+                assert fragment not in text, f"{fragment!r} leaked: {text!r}"
+
+    @pytest.mark.parametrize(
+        "token_texts, reasoning, content, tool_call", SPLIT_MARKER_CASES
+    )
+    def test_char_by_char(
+        self, mock_tokenizer, mock_request, token_texts, reasoning, content, tool_call
+    ):
+        """One char per delta splits every marker at every position."""
+        deltas = list("".join(token_texts))
+
+        got = self._stream(Gemma4ToolParser(mock_tokenizer), mock_request, deltas)
+
+        assert got == (reasoning, content, tool_call)
