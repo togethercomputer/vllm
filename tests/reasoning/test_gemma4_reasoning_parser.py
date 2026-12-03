@@ -417,3 +417,22 @@ def test_partial_marker_len():
     assert _partial_marker_len("<b", markers) == 0
     # A complete shorter marker is not a partial one.
     assert _partial_marker_len("x<a>", ("<a>", "<bcdef>")) == 0
+
+
+def test_stop_string_exempt_span():
+    from vllm.reasoning.basic_parsers import BaseThinkingReasoningParser
+    from vllm.reasoning.gemma4_reasoning_parser import Gemma4ReasoningParser
+
+    # Default: stop strings match against all generated text.
+    assert ReasoningParser.stop_string_exempt_span() is None
+    assert BaseThinkingReasoningParser.stop_string_exempt_span() is None
+    # Gemma4: the thinking channel is exempt. Available on the class, since
+    # the Responses path has no parser instance when it builds the sampling
+    # params.
+    assert (
+        ReasoningParserManager.get_reasoning_parser("gemma4") is Gemma4ReasoningParser
+    )
+    assert Gemma4ReasoningParser.stop_string_exempt_span() == (
+        "<|channel>",
+        "<channel|>",
+    )

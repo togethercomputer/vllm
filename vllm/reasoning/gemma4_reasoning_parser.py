@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 # This prefix must be stripped to expose only the actual reasoning content.
 _THOUGHT_PREFIX = "thought\n"
 
+# Marker text that opens and closes the thinking channel.
+_CHANNEL_START = "<|channel>"
+_CHANNEL_END = "<channel|>"
+
 
 class Gemma4ReasoningParser(BaseThinkingReasoningParser):
     """
@@ -93,12 +97,19 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
     @property
     def start_token(self) -> str:
         """The token that starts reasoning content."""
-        return "<|channel>"
+        return _CHANNEL_START
 
     @property
     def end_token(self) -> str:
         """The token that ends reasoning content."""
-        return "<channel|>"
+        return _CHANNEL_END
+
+    @classmethod
+    def stop_string_exempt_span(cls) -> tuple[str, str] | None:
+        """Stop strings apply to the answer, not to the thinking channel:
+        a stop string that also occurs in the thinking would otherwise end
+        generation there and leave the response without content."""
+        return (_CHANNEL_START, _CHANNEL_END)
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         start_token_id = self.start_token_id

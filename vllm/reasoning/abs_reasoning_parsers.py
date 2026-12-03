@@ -183,6 +183,23 @@ class ReasoningParser:
         """
         return False
 
+    @classmethod
+    def stop_string_exempt_span(cls) -> tuple[str, str] | None:
+        """
+        Return the (start, end) marker text of the reasoning block inside
+        which stop strings must not match, or None (the default) to match
+        stop strings against all generated text.
+
+        Stop strings are matched on the generated text before any parser
+        sees it. By default a stop string that also occurs in the reasoning
+        therefore ends generation there, and the response has no content.
+        A parser whose reasoning is delimited by literal marker text in the
+        output can return the markers to keep stop strings to the text
+        outside the block. A request can opt out with
+        ``vllm_xargs={"stop_exempt_span": "off"}``.
+        """
+        return None
+
     def adjust_request(
         self, request: "ChatCompletionRequest | ResponsesRequest"
     ) -> "ChatCompletionRequest | ResponsesRequest":
