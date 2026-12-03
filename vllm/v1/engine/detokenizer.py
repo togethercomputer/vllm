@@ -26,6 +26,11 @@ USE_FAST_DETOKENIZER = version.parse(tokenizers.__version__) >= version.parse("0
 # Error string from https://github.com/huggingface/tokenizers/blob/909fdde2a4ffedd9295206f705eb612be2a91b12/tokenizers/src/tokenizer/mod.rs#L1042
 INVALID_PREFIX_ERR_MSG = "Invalid prefix encountered"
 
+# Key in ``SamplingParams.extra_args`` holding a ``[start, end]`` pair of
+# marker strings. Stop strings are not matched in the text between the
+# markers (a reasoning block), see ``ReasoningParser.stop_string_exempt_span``.
+STOP_EXEMPT_SPAN_KEY = "stop_exempt_span"
+
 
 class IncrementalDetokenizer:
     def __init__(self):
@@ -81,6 +86,20 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         self.min_tokens = params.min_tokens
         self.include_stop_str_in_output = params.include_stop_str_in_output
 
+        # Marker pair delimiting text that stop strings must not match in
+        # (a reasoning block). Ignored when a stop string contains a marker,
+        # so that such a request keeps matching against all output.
+        self.stop_exempt_span: tuple[str, str] | None = None
+        span = (params.extra_args or {}).get(STOP_EXEMPT_SPAN_KEY)
+        if (
+            self.stop
+            and isinstance(span, (list, tuple))
+            and len(span) == 2
+            and all(isinstance(marker, str) and marker for marker in span)
+            and not any(marker in s for s in self.stop for marker in span)
+        ):
+            self.stop_exempt_span = (span[0], span[1])
+
         # Number of chars to hold back when stop strings are to be excluded
         # from streamed output.
         if self.stop and not self.include_stop_str_in_output:
@@ -133,6 +152,7 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
                 new_char_count=len(self.output_text) - stop_check_offset,
                 stop=self.stop,
                 include_in_output=self.include_stop_str_in_output,
+                exempt_span=self.stop_exempt_span,
             )
             if stop is not None:
                 stop_string, truncate_to = stop
@@ -306,6 +326,7 @@ def check_stop_strings(
     new_char_count: int,
     stop: list[str],
     include_in_output: bool,
+    exempt_span: tuple[str, str] | None = None,
 ) -> tuple[str, int] | None:
     """Check if any stop strings are matched and truncate sequence
     output text accordingly.
@@ -315,6 +336,10 @@ def check_stop_strings(
     Where stop_string is the matched stop string and offset is the
     length to which output_text should be truncated, or -1 for no
     truncation.
+
+    If exempt_span is a (start, end) pair of marker strings, a match that
+    begins inside a block opened by start and not yet closed by end is
+    skipped.
     """
     if not new_char_count or not stop:
         return None
@@ -323,6 +348,11 @@ def check_stop_strings(
         stop_string_len = len(stop_str)
         # Avoid searching already-searched text.
         stop_index = output_text.find(stop_str, 1 - new_char_count - stop_string_len)
+        if exempt_span is not None:
+            while stop_index != -1 and _in_exempt_span(
+                output_text, stop_index, exempt_span
+            ):
+                stop_index = output_text.find(stop_str, stop_index + 1)
         if stop_index == -1:
             continue
 
@@ -337,3 +367,10 @@ def check_stop_strings(
         # or end of the stop string.
         return stop_str, stop_index
     return None
+
+
+def _in_exempt_span(output_text: str, index: int, span: tuple[str, str]) -> bool:
+    """Whether index lies in a block opened by span[0] that span[1] has not
+    closed before index."""
+    start = output_text.rfind(span[0], 0, index)
+    return start != -1 and output_text.rfind(span[1], start, index) == -1

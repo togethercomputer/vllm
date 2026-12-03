@@ -107,7 +107,10 @@ from vllm.entrypoints.openai.responses.utils import (
     construct_tool_dicts,
     extract_tool_types,
 )
-from vllm.entrypoints.openai.utils import merge_delta_messages
+from vllm.entrypoints.openai.utils import (
+    exempt_reasoning_from_stop_strings,
+    merge_delta_messages,
+)
 from vllm.entrypoints.serve.render.serving import OpenAIServingRender
 from vllm.entrypoints.utils import get_max_tokens
 from vllm.exceptions import VLLMValidationError
@@ -429,6 +432,10 @@ class OpenAIServingResponses(OpenAIServing):
 
             sampling_params = request.to_sampling_params(
                 default_max_tokens, self.default_sampling_params
+            )
+            exempt_reasoning_from_stop_strings(
+                sampling_params,
+                self.parser.reasoning_parser_cls if self.parser else None,
             )
 
             trace_headers = (

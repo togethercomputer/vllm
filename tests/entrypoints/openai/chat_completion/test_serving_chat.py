@@ -2522,3 +2522,110 @@ async def test_handoff_without_reasoning_sends_no_empty_chunk(parser_serving_cha
         {"reasoning": "Hmm"},
         {"content": "xyz"},
     ]
+
+
+class _MarkerReasoningParser(ReasoningParser):
+    """Minimal parser whose reasoning is delimited by marker text."""
+
+    def __init__(self, tokenizer, *args, **kwargs):
+        self.model_tokenizer = tokenizer
+
+    @classmethod
+    def stop_string_exempt_span(cls):
+        return ("<|channel>", "<channel|>")
+
+    def is_reasoning_end(self, input_ids):
+        return True
+
+    def extract_content_ids(self, input_ids):
+        return input_ids
+
+    def extract_reasoning(self, model_output, request):
+        return None, model_output
+
+    def extract_reasoning_streaming(self, *args, **kwargs):
+        return None
+
+
+class _PlainReasoningParser(_MarkerReasoningParser):
+    @classmethod
+    def stop_string_exempt_span(cls):
+        return None
+
+
+class TestStopStringExemptSpan:
+    """Stop strings are kept out of the reasoning block: the serving layer
+    hands the parser's marker pair to the engine in the sampling params."""
+
+    @staticmethod
+    async def _extra_args(parser_cls, **request_kwargs):
+        mock_engine = MagicMock(spec=AsyncLLM)
+        mock_engine.errored = False
+        mock_engine.model_config = MockModelConfig()
+        mock_engine.input_processor = MagicMock()
+        mock_engine.io_processor = MagicMock()
+        mock_engine.renderer = _build_renderer(mock_engine.model_config)
+        serving_chat = _build_serving_chat(mock_engine)
+        serving_chat.reasoning_parser_cls = parser_cls
+        req = ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "what is 1+1?"}],
+            **request_kwargs,
+        )
+        with suppress(Exception):
+            await serving_chat.create_chat_completion(req)
+        assert mock_engine.generate.call_count == 1
+        return mock_engine.generate.call_args.args[1].extra_args, req
+
+    @pytest.mark.asyncio
+    async def test_marker_parser_with_stop_strings(self):
+        for stop in (["END"], "END", ["a", "b"]):
+            extra_args, _ = await self._extra_args(_MarkerReasoningParser, stop=stop)
+            assert extra_args == {"stop_exempt_span": ["<|channel>", "<channel|>"]}
+
+    @pytest.mark.asyncio
+    async def test_no_stop_strings_leaves_sampling_params_alone(self):
+        for kwargs in ({}, {"stop": []}, {"stop": None}):
+            extra_args, _ = await self._extra_args(_MarkerReasoningParser, **kwargs)
+            assert extra_args is None
+
+    @pytest.mark.asyncio
+    async def test_other_parsers_and_no_parser_are_unchanged(self):
+        for parser_cls in (_PlainReasoningParser, None):
+            extra_args, _ = await self._extra_args(parser_cls, stop=["END"])
+            assert extra_args is None
+
+    @pytest.mark.asyncio
+    async def test_request_xargs_are_kept_and_not_mutated(self):
+        xargs = {"my_arg": 1}
+        extra_args, req = await self._extra_args(
+            _MarkerReasoningParser, stop=["END"], vllm_xargs=xargs
+        )
+        assert extra_args == {
+            "my_arg": 1,
+            "stop_exempt_span": ["<|channel>", "<channel|>"],
+        }
+        assert req.vllm_xargs == {"my_arg": 1}
+
+    @pytest.mark.asyncio
+    async def test_request_can_opt_out(self):
+        extra_args, _ = await self._extra_args(
+            _MarkerReasoningParser,
+            stop=["END"],
+            vllm_xargs={"stop_exempt_span": "off"},
+        )
+        assert extra_args == {"stop_exempt_span": "off"}
+
+    def test_helper_accepts_class_and_instance(self):
+        from vllm.entrypoints.openai.utils import exempt_reasoning_from_stop_strings
+        from vllm.sampling_params import SamplingParams
+
+        for parser in (
+            Gemma4ReasoningParser,
+            Gemma4ReasoningParser(_gemma4_tokenizer()),
+        ):
+            params = SamplingParams(stop=["END"])
+            exempt_reasoning_from_stop_strings(params, parser)
+            assert params.extra_args == {
+                "stop_exempt_span": ["<|channel>", "<channel|>"]
+            }

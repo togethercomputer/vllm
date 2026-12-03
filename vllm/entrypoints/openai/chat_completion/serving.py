@@ -62,6 +62,7 @@ from vllm.entrypoints.openai.parser.harmony_utils import (
     parse_chat_output,
 )
 from vllm.entrypoints.openai.utils import (
+    exempt_reasoning_from_stop_strings,
     maybe_filter_parallel_tool_calls,
     merge_delta_messages,
 )
@@ -283,6 +284,7 @@ class OpenAIServingChat(OpenAIServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+                exempt_reasoning_from_stop_strings(sampling_params, reasoning_parser)
 
             self._log_inputs(
                 sub_request_id,
